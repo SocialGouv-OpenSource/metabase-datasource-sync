@@ -64,6 +64,8 @@ class Handler(BaseHTTPRequestHandler):
             for database in STATE["databases"]:
                 copy = dict(database)
                 copy["details"] = {k: v for k, v in database["details"].items() if k != "password"}
+                if "description" in database:
+                    copy["description"] = database["description"]
                 masked.append(copy)
             return self._send(200, {"data": masked, "total": len(masked)})
         return self._send(404, {"message": "not found"})
@@ -87,6 +89,8 @@ class Handler(BaseHTTPRequestHandler):
             if not self._authed():
                 return self._send(401, {"message": "unauthenticated"})
             body = self._body()
+            # Comme le vrai (v0.63) : la `description` est absente du schéma de création, le
+            # champ du corps est ignoré — le client doit la poser par un PUT de suivi.
             database = add_database(body["name"], body["engine"], body["details"],
                                     is_on_demand=False, cache_ttl=None)
             STATE["writes"].append(("POST", database["name"], body["details"].get("user")))
@@ -110,6 +114,9 @@ class Handler(BaseHTTPRequestHandler):
                 if any(database.get(flag) for flag in ("is_sample", "is_audit")):
                     return self._send(400, {"message": "Cannot modify a reserved database"})
                 database["name"] = body.get("name", database["name"])
+                if "description" in body:
+                    # Comme le vrai (v0.63) : description fournie -> remplacée ; absente -> intacte.
+                    database["description"] = body["description"]
                 database["details"].update(body["details"])
                 for field, reset in RESET_ON_PUT.items():
                     database[field] = body.get(field, reset)

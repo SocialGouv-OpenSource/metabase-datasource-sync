@@ -67,6 +67,7 @@ Tout passe par l'environnement.
 | `DS_COUNT` | `0` | nombre de sources |
 | `DS<i>_NAME` | — | nom affiché dans Metabase ; sert de clé d'idempotence |
 | `DS<i>_ID` | — | identifiant Metabase de la source à adopter ; prime sur le nom et l'adressage, interdit la création (voir « Instance migrée ») |
+| `DS<i>_LOGICAL_ID` | nom de l'entrée | identité logique portée dans `description` ; le chart y met le `secretName` (voir « Instance migrée ») |
 | `DS<i>_ENGINE` | `postgres` | moteur Metabase |
 | `DS<i>_DIR` | — | répertoire où le Secret est monté |
 | `DS<i>_KEYS` | `{}` | JSON : champ de `details` → nom du fichier dans `DS<i>_DIR` |
@@ -93,7 +94,7 @@ ces variables, monte les Secrets en volume et câble la sonde de liveness sur le
 > cloisonne pas les données. Régler les permissions côté Metabase, et vérifier avec un compte
 > non-admin. Pour garder ce provisioning manuel : `CREATE_IF_MISSING=false`.
 
-## Instance migrée : épingler l'identifiant
+## Instance migrée : la possession, pas le repérage
 
 Une instance Metabase restaurée depuis une autre (dump de l'ancienne plateforme) porte des sources
 au nom de l'ancienne instance, pointées sur l'**ancien** hôte. Ni le nom de la configuration ni
@@ -101,15 +102,31 @@ l'adressage ne les retrouvent — l'hôte change par définition — et, sans au
 programme crée des sources neuves et vides à côté, tandis que questions et tableaux de bord restent
 sur les anciennes, cassées.
 
-`DS<i>_ID` nomme la source à adopter par son identifiant (visible dans l'URL de l'administration
-Metabase : `/admin/databases/<id>`). Posé, il prime sur tout le reste : la source est réécrite sur
-les nouveaux identifiants, sans renommage, et son absence est une **erreur**, jamais une création.
+**Le marqueur** : à chaque écriture qu'il fait (création, adoption, réécriture), le programme
+fusionne dans la `description` de la source une ligne
+`managed-by=metabase-datasource-sync ds=<identité logique>` — le reste du texte, s'il y en a, est
+préservé verbatim. Une source marquée pour une entrée est ensuite retrouvée **par son marqueur
+seul**, avant le nom et l'adressage ; comme un dump/restore préserve `description`, toute
+migration ultérieure se ré-adopte sans geste. L'identité logique est `DS<i>_LOGICAL_ID` — le
+chart y met le `secretName`, stable aux rotations et aux renames.
+
+**Le premier passage** reste manuel : rien ne lie une source v1 à la base v2 tant que personne ne
+l'a écrit. `DS<i>_ID` nomme la source à adopter par son identifiant (visible dans l'URL de
+l'administration Metabase : `/admin/databases/<id>`) ; à la première réécriture, le marqueur est
+posé, et l'environnement ne redemande jamais rien. Quand le programme crée une source alors que
+des sources sans marqueur existent déjà, il liste ces candidates avec leur identifiant dans son
+journal — c'est le symptôme exact d'une instance migrée non rattachée.
 
 ## Ce qu'il refuse de faire
 
 - **Écrire dans une base réservée** de Metabase (`is_sample`, `is_audit`, `is_attached_dwh`).
 - **Créer une source épinglée.** Une source dont `DS<i>_ID` est posé et qui n'existe pas est une
   erreur, pas un manque à combler.
+- **Toucher une source possédée par une autre entrée.** Une source marquée pour une identité
+  logique donnée n'est candidate que pour elle ; ni le nom ni l'adressage d'une autre entrée ne
+  peuvent l'adopter, et un `DS<i>_ID` qui la vise est un refus.
+- **Choisir entre deux sources marquées pour la même entrée** : deux sources portant le marqueur
+  d'une même identité est une situation ambiguë, refusée bruyamment.
 - **Choisir entre deux candidates.** Une source est retrouvée par son nom, à défaut par
   `(moteur, host, port, dbname)`. Si plusieurs correspondent, il refuse bruyamment plutôt que de
   réécrire la connexion d'une source qui ne lui appartient pas.

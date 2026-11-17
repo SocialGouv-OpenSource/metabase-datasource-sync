@@ -108,6 +108,35 @@ def psql(sql, database=PG_DB):
     return result.stdout.strip()
 
 
+LEGACY_NAME = "SIRENA (anonymise, ancienne instance)"
+
+
+def cleanup_sources(token):
+    """Supprime les sources créées par les runs précédents : la suite pilote des créations
+    nommées, un instance sale ferait échouer « un seul exemplaire » et les appariements."""
+    listing = call("/api/database", token=token)
+    databases = listing["data"] if isinstance(listing, dict) else listing
+    for db in databases:
+        if db.get("name") in (SOURCE_NAME, LEGACY_NAME, "nom-de-la-configuration",
+                              "nom-de-la-configuration-seule"):
+            call("/api/database/{}".format(db["id"]), "DELETE", token=token)
+
+
+def pg_drop_role(name):
+    """Supprime un rôle proprement : les privilèges résiduels (connect, usage, select) bloquent
+    un `drop role` nu. À révoquer avant — c'est ce qui rend la suite rejouable sur un PG déjà
+    servi par un run précédent."""
+    psql(
+        "do $$ begin "
+        "if exists (select from pg_roles where rolname = '{name}') then "
+        "revoke all on database {db} from {name}; "
+        "revoke all on schema public from {name}; "
+        "revoke all on all tables in schema public from {name}; "
+        "drop role {name}; "
+        "end if; end $$;".format(name=name, db=PG_DB)
+    )
+
+
 def write_secret(directory, user, password):
     os.makedirs(directory, exist_ok=True)
     values = {"PGHOST": PG_HOST_FOR_METABASE, "PGPORT": "5432", "PGDATABASE": PG_DB,
@@ -180,7 +209,7 @@ def scenario_pinned(token, work):
     listing = call("/api/database", token=token)
     databases = listing["data"] if isinstance(listing, dict) else listing
     check("aucune source creee sous le nom de la configuration",
-          not any(db.get("name") == "nom-de-la-configuration" for db in databases))
+          not any(db.get("name") == "nom-de-la-configuration-seule" for db in databases))
     after = next((db for db in databases if db["id"] == migrated["id"]), None)
     details = (after or {}).get("details") or {}
     check("la source migree est reecrite sur la nouvelle base",
@@ -212,17 +241,66 @@ def scenario_throttling(work):
     check("une seule tentative en 15 s malgre POLL_SECONDS=2", attempts == 1, str(attempts))
 
 
+def scenario_marker(token, work):
+    """Re-migration RÉELLE simulée : une source porte notre marqueur dans sa `description` avec
+    un autre nom et une autre adresse — elle doit être adoptée sans id, la description humaine
+    préservée, et aucune source créée. C'est le contrat qui rend les migrations suivantes
+    zéro-touch."""
+    print("--- marqueur reel : adoption sans id, description fusionnee ---")
+    secret_dir = os.path.join(work, "marker")
+    write_secret(secret_dir, "lecteur_un", "un-mot-de-passe")
+    created = call("/api/database", "POST", {
+        "name": LEGACY_NAME, "engine": "postgres",
+        "details": {"host": PG_HOST_FOR_METABASE, "port": 5432, "dbname": "postgres",
+                    "user": PG_SUPERUSER, "password": PG_SUPERPASS, "ssl": False,
+                    "ssl-mode": "disable", "tunnel-enabled": False},
+    }, token=token)
+    # Le POST de v0.63 strippe la description : poser l'état « source migrée marquée » par PUT,
+    # comme le ferait le dump d'une instance déjà suivie.
+    call("/api/database/{}".format(created["id"]), "PUT", {
+        "description": "annotation humaine\nmanaged-by=metabase-datasource-sync ds="
+                       "nom-de-la-configuration-seule",
+    }, token=token)
+    output = run_sync({
+        # Identité DISTINCTE du scénario épinglé : le même marqueur sur deux sources déclenche
+        # le refus « deux sources marquées pour moi », comportement voulu du binaire.
+        "DS_COUNT": "1", "DS0_NAME": "nom-de-la-configuration-seule",
+        "DS0_ENGINE": "postgres", "DS0_DIR": secret_dir,
+        "DS0_KEYS": '{"host":"PGHOST","port":"PGPORT","dbname":"PGDATABASE","user":"PGUSER",'
+                    '"password":"PGPASSWORD","ssl-mode":"PGSSLMODE"}',
+        "DS0_EXTRA": '{"ssl":false,"tunnel-enabled":false}',
+    }, 12, work)
+    listing = call("/api/database", token=token)
+    databases = listing["data"] if isinstance(listing, dict) else listing
+    check("aucune source creee sous le nom de la configuration",
+          not any(db.get("name") == "nom-de-la-configuration-seule" for db in databases))
+    after = next((db for db in databases if db["id"] == created["id"]), None)
+    details = (after or {}).get("details") or {}
+    check("la source marquee est reecrite sur la nouvelle base",
+          details.get("dbname") == PG_DB and details.get("user") == "lecteur_un", str(details))
+    description = (after or {}).get("description") or ""
+    check("l'annotation humaine survit a cote du marqueur",
+          description.startswith("annotation humaine\n")
+          and description.count("managed-by=metabase-datasource-sync ds=") == 1,
+          repr(description))
+    rows = query_rows(token, created["id"])
+    check("la source marquee est interrogeable", rows == [[7]], str(rows))
+    print(output.strip()[-400:])
+
+
 def main():
     print("--- attente de Metabase ---")
     wait_ready()
     token = bootstrap_admin()
     print("admin provisionne, session obtenue")
+    cleanup_sources(token)
 
     # Une table réelle à interroger, et un premier rôle de lecture.
     psql("create table if not exists acceptation(id int); "
-         "insert into acceptation select generate_series(1,7) "
-         "on conflict do nothing;")
-    psql("drop role if exists lecteur_un; create role lecteur_un login password 'un-mot-de-passe';")
+         "truncate acceptation; "
+         "insert into acceptation select generate_series(1,7);")
+    pg_drop_role("lecteur_un")
+    psql("create role lecteur_un login password 'un-mot-de-passe';")
     psql("grant connect on database {} to lecteur_un; grant usage on schema public to lecteur_un; "
          "grant select on all tables in schema public to lecteur_un;".format(PG_DB))
 
@@ -269,8 +347,8 @@ def main():
             check("requete SQL reelle a travers Metabase", rows == [[7]], str(rows))
 
         print("--- rotation ---")
-        psql("drop role if exists lecteur_deux; "
-             "create role lecteur_deux login password 'un-autre-mot-de-passe';")
+        pg_drop_role("lecteur_deux")
+        psql("create role lecteur_deux login password 'un-autre-mot-de-passe';")
         psql("grant connect on database {} to lecteur_deux; "
              "grant usage on schema public to lecteur_deux; "
              "grant select on all tables in schema public to lecteur_deux;".format(PG_DB))
@@ -299,6 +377,7 @@ def main():
     print(output.strip()[-1500:])
 
     scenario_pinned(token, work)
+    scenario_marker(token, work)
     scenario_throttling(work)
     shutil.rmtree(work, ignore_errors=True)
     print("--- {} echec(s) ---".format(len(failures)))

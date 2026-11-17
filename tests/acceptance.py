@@ -138,7 +138,11 @@ def scenario_nominal():
         check("extraDetails appliqués", pg["details"]["ssl"] is True and mysql["details"]["ssl"] is False)
 
         time.sleep(2.5)
-        check("silence tant que rien ne bouge", len(stub.STATE["writes"]) == 2, str(stub.STATE["writes"]))
+        # Provision initial = 2 POST + 2 PUT de pose du marqueur : le POST de création est
+        # dépourvu de description côté Metabase, le binaire la pose par un PUT de suivi.
+        check("silence tant que rien ne bouge",
+              len(stub.STATE["writes"]) == 4 and len([w for w in stub.STATE["writes"] if w[0] == "POST"]) == 2,
+              str(stub.STATE["writes"]))
         check("une seule connexion réutilisée", stub.STATE["logins"] == 1, str(stub.STATE["logins"]))
 
         write_secret(pg_dir, pg_secret("v-reader-bbbb", PG_PASSWORD_2))
@@ -148,7 +152,8 @@ def scenario_nominal():
               str(stub.STATE["writes"]))
         check("nouveau password transmis", pg["details"]["password"] == PG_PASSWORD_2)
         check("la source non tournée n'est pas réécrite",
-              len([w for w in stub.STATE["writes"] if w[1] == "Entrepôt MySQL"]) == 1)
+              len([w for w in stub.STATE["writes"] if w[1] == "Entrepôt MySQL"]) == 2
+              and [w[0] for w in stub.STATE["writes"] if w[1] == "Entrepôt MySQL"] == ["POST", "PUT"])
 
         stub.STATE["databases"][0]["name"] = "Base applicative (anonymisée)"
         write_secret(pg_dir, pg_secret("v-reader-cccc", PG_PASSWORD_1))
@@ -263,12 +268,12 @@ def scenario_local_drift():
         "DS0_DIR": directory, "DS0_KEYS": PG_KEYS, "DS0_EXTRA": "{}",
     }) as run:
         time.sleep(2.5)
-        check("source créée", len(stub.STATE["writes"]) == 1)
+        check("source créée", len(stub.STATE["writes"]) == 2)
         # Password renouvelé EN PLACE : l'utilisateur ne change pas, donc le témoin visible non
         # plus. C'est l'empreinte de l'état voulu qui doit déclencher la réécriture.
         write_secret(directory, pg_secret("utilisateur-stable", PG_PASSWORD_2))
         time.sleep(3)
-        check("le password seul déclenche un PUT", len(stub.STATE["writes"]) == 2,
+        check("le password seul déclenche un PUT", len(stub.STATE["writes"]) == 3,
               str(stub.STATE["writes"]))
         check("le nouveau password est bien en place",
               stub.STATE["databases"][0]["details"]["password"] == PG_PASSWORD_2)
@@ -292,7 +297,8 @@ def scenario_periodic():
         time.sleep(4)
         check("l'état distant est re-interrogé même sans dérive", stub.STATE["lists"] > first,
               "{} -> {}".format(first, stub.STATE["lists"]))
-        check("mais rien n'est réécrit", len(stub.STATE["writes"]) == 1, str(stub.STATE["writes"]))
+        # Création = POST + PUT de pose du marqueur ; ensuite, silence.
+        check("mais rien n'est réécrit", len(stub.STATE["writes"]) == 2, str(stub.STATE["writes"]))
     shutil.rmtree(work, ignore_errors=True)
 
 
@@ -478,6 +484,146 @@ def scenario_throttling_mid_pass():
     shutil.rmtree(work, ignore_errors=True)
 
 
+def scenario_marker_adoption():
+    """Le marqueur dans `description` EST la clé : une source marquée pour cette entrée est
+    adoptée sans id, sans nom ni adresse communs — c'est ce qui rend une migration suivante
+    zéro-touch. Le texte humain de la description est préservé."""
+    print("--- marqueur : adoption sans id ni nom ni adresse ---")
+    stub, port = fresh_stub()
+    work = tempfile.mkdtemp(prefix="mds-marker-")
+    directory = os.path.join(work, "ds0")
+    write_secret(directory, pg_secret("v-reader-aaaa", PG_PASSWORD_1))
+    marker = "managed-by=metabase-datasource-sync ds=cible"
+    migrated = stub.add_database(
+        "SIRENA (anonymisé)", "postgres",
+        {"host": "ancien-hote", "port": 5432, "dbname": "sirena", "user": "avnadmin",
+         "password": "ancien"},
+        description="annotation humaine\n" + marker, is_on_demand=True)
+    decoy = stub.add_database("cible", "postgres",
+                              {"host": "autre", "port": 5432, "dbname": "autre", "user": "u"})
+    with Runner(stub, port, work, {
+        "DS_COUNT": "1", "DS0_NAME": "cible", "DS0_ENGINE": "postgres",
+        "DS0_DIR": directory, "DS0_KEYS": PG_KEYS, "DS0_EXTRA": "{}",
+    }):
+        time.sleep(3)
+    check("aucune création", not any(w[0] == "POST" for w in stub.STATE["writes"]),
+          str(stub.STATE["writes"]))
+    check("la source marquée est réécrite",
+          migrated["details"].get("host") == "cluster-rw.svc.cluster.local"
+          and migrated["details"].get("user") == "v-reader-aaaa", str(migrated["details"]))
+    check("son nom est intact", migrated["name"] == "SIRENA (anonymisé)", migrated["name"])
+    check("l'homonyme non marquée n'est pas touchée", decoy["details"].get("host") == "autre")
+    check("le texte humain de la description survit",
+          migrated.get("description", "").startswith("annotation humaine\n"))
+    check("une seule ligne de marqueur",
+          migrated.get("description", "").count(marker) == 1, repr(migrated.get("description")))
+    shutil.rmtree(work, ignore_errors=True)
+
+
+def scenario_re_migration():
+    """Re-migration : une NOUVELLE instance dont le fichier ne contient que la source marquée
+    (ancien nom, ancien hôte) est ré-adoptée sans id et sans geste — la photocopie a emporté la
+    mention."""
+    print("--- re-migration : ré-adoption par le marqueur seul ---")
+    stub, port = fresh_stub()
+    work = tempfile.mkdtemp(prefix="mds-remig-")
+    directory = os.path.join(work, "ds0")
+    write_secret(directory, pg_secret("v-reader-aaaa", PG_PASSWORD_1))
+    env = {"DS_COUNT": "1", "DS0_NAME": "cible", "DS0_ENGINE": "postgres",
+           "DS0_DIR": directory, "DS0_KEYS": PG_KEYS, "DS0_EXTRA": "{}"}
+    with Runner(stub, port, work, env):
+        time.sleep(3)
+    created = stub.STATE["databases"][0]
+    marker = created.get("description", "")
+    check("la création a posé le marqueur", marker.startswith("managed-by="), repr(marker))
+    # « Migration » : une instance neuve ne contient que la source marquée, revenue à l'ancien
+    # état (nom, hôte, utilisateur d'avant).
+    stub2, port2 = fresh_stub()
+    stub2.add_database("SIRENA (anonymisé)", "postgres",
+                       {"host": "ancien-hote", "port": 5432, "dbname": "sirena",
+                        "user": "avnadmin", "password": "ancien"},
+                       description=marker)
+    with Runner(stub2, port2, work, env):
+        time.sleep(3)
+    check("aucune création sur l'instance migrée",
+          not any(w[0] == "POST" for w in stub2.STATE["writes"]), str(stub2.STATE["writes"]))
+    adopted = stub2.STATE["databases"][0]
+    check("la source marquée est ré-adoptée",
+          adopted["details"].get("user") == "v-reader-aaaa", str(adopted["details"]))
+    check("son marqueur est intact",
+          adopted.get("description") == marker, repr(adopted.get("description")))
+    shutil.rmtree(work, ignore_errors=True)
+
+
+def scenario_marker_conflicts():
+    """Deux sources marquées pour la même entrée : refus. Une source marquée pour une AUTRE
+    entrée : jamais candidate, ni par nom ni par adresse ; une autre entrée homonyme reste
+    adoptable par son nom."""
+    print("--- marqueur : conflits et exclusions ---")
+    stub, port = fresh_stub()
+    work = tempfile.mkdtemp(prefix="mds-conflict-")
+    directory = os.path.join(work, "ds0")
+    write_secret(directory, pg_secret("v-reader-aaaa", PG_PASSWORD_1))
+    marker = "managed-by=metabase-datasource-sync ds=cible"
+    stub.add_database("A", "postgres", {"host": "a", "port": 5432, "dbname": "a", "user": "u"},
+                      description=marker)
+    stub.add_database("B", "postgres", {"host": "b", "port": 5432, "dbname": "b", "user": "u"},
+                      description=marker)
+    with Runner(stub, port, work, {
+        "DS_COUNT": "1", "DS0_NAME": "cible", "DS0_ENGINE": "postgres",
+        "DS0_DIR": directory, "DS0_KEYS": PG_KEYS, "DS0_EXTRA": "{}",
+    }) as run:
+        time.sleep(3)
+    check("deux sources marquées pour moi : rien n'est écrit", stub.STATE["writes"] == [])
+    check("le conflit est journalisé", "refus de choisir" in run.output, run.output[-300:])
+
+    stub, port = fresh_stub()
+    # La source possédée par une autre entrée porte NOTRE nom ET notre adresse : c'est le seul
+    # appariement possible. Sans l'exclusion, elle serait adoptée par le nom — et réécrite.
+    owned = stub.add_database("cible", "postgres",
+                              {"host": "cluster-rw.svc.cluster.local", "port": 5432,
+                               "dbname": "appdb", "user": "ancien"},
+                              description="managed-by=metabase-datasource-sync ds=autre-entree")
+    with Runner(stub, port, work, {
+        "DS_COUNT": "1", "DS0_NAME": "cible", "DS0_ENGINE": "postgres",
+        "DS0_DIR": directory, "DS0_KEYS": PG_KEYS, "DS0_EXTRA": "{}",
+    }):
+        time.sleep(3)
+    check("la source d'autrui n'est ni adoptée ni réécrite",
+          owned["details"].get("user") == "ancien", str(owned["details"]))
+    check("une source neuve est créée à la place",
+          any(w[0] == "POST" for w in stub.STATE["writes"]), str(stub.STATE["writes"]))
+    check("la source neuve porte le marqueur (le PUT de suivi l'a visée elle)",
+          "managed-by=metabase-datasource-sync ds=cible" in
+          stub.STATE["databases"][-1].get("description", ""))
+    check("la source d'autrui n'a reçu aucune écriture",
+          owned["details"].get("user") == "ancien"
+          and owned["description"] == "managed-by=metabase-datasource-sync ds=autre-entree",
+          str(owned))
+    shutil.rmtree(work, ignore_errors=True)
+
+
+def scenario_discovery():
+    """Découverte assistée : créer alors que des sources sans marqueur existent est le symptôme
+    d'une instance migrée non rattachée — le journal liste les candidates avec leur id."""
+    print("--- découverte assistée : les candidates sont listées à la création ---")
+    stub, port = fresh_stub()
+    work = tempfile.mkdtemp(prefix="mds-discovery-")
+    directory = os.path.join(work, "ds0")
+    write_secret(directory, pg_secret("v-reader-aaaa", PG_PASSWORD_1))
+    stub.add_database("Vieille source v1", "postgres",
+                      {"host": "ancien-hote", "port": 5432, "dbname": "sirena", "user": "u"})
+    with Runner(stub, port, work, {
+        "DS_COUNT": "1", "DS0_NAME": "cible", "DS0_ENGINE": "postgres",
+        "DS0_DIR": directory, "DS0_KEYS": PG_KEYS, "DS0_EXTRA": "{}",
+    }) as run:
+        time.sleep(3)
+    check("la création reste permise", any(w[0] == "POST" for w in stub.STATE["writes"]))
+    check("la candidate est listée avec son id",
+          "DS0_ID" in run.output and "Vieille source v1" in run.output, run.output[-400:])
+    shutil.rmtree(work, ignore_errors=True)
+
+
 if __name__ == "__main__":
     nominal_output = scenario_nominal()
     scenario_preserved_fields()
@@ -492,6 +638,10 @@ if __name__ == "__main__":
     scenario_invalid_id()
     scenario_real_throttling()
     scenario_throttling_mid_pass()
+    scenario_marker_adoption()
+    scenario_re_migration()
+    scenario_marker_conflicts()
+    scenario_discovery()
     print("--- journal du réconciliateur (nominal) ---")
     print(nominal_output.strip())
     print("--- {} échec(s) ---".format(len(failures)))

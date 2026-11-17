@@ -54,6 +54,16 @@ une seule branche avec deux versions, et `task msrv` rougissait par construction
 `rust-version` passent donc par le manager maison de `.github/renovate.json5`, sur `docker` comme
 le `FROM` ; le manager natif est éteint. Ne pas le rallumer « pour simplifier ».
 
+**La possession d'une source vit dans sa `description`.** À chaque écriture (création, adoption,
+réécriture), le programme fusionne une ligne `managed-by=metabase-datasource-sync ds=<identité>`
+— valeur = `DS<i>_LOGICAL_ID`, que les charts posent au `secretName` — et retrouve ensuite la
+source **par son marqueur seul**, avant le nom et l'adressage. C'est ce qui rend une migration
+d'instance par dump/restore zéro-touch : la copie emporte la `description`. Une source marquée
+pour une autre entrée n'est jamais candidate ; deux sources marquées pour la même entrée : refus.
+Le POST de création de Metabase v0.63 ignore la `description` : le programme la pose par un PUT
+de suivi. `description` n'entre ni dans l'empreinte ni dans la dérive (pas de boucle de
+réécriture). Décision et alternatives écartées : [docs/adr/0001](docs/adr/0001-adoption-des-sources-migrees.md).
+
 **Un tag ne publie que la version qu'il annonce.** `docker-release.yaml` refuse de publier quand
 `vX.Y.Z` ne correspond pas au `version` de `Cargo.toml` — un `--version` qui ment ne se découvre
 qu'en diagnostic, au pire moment.

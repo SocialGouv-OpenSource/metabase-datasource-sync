@@ -119,9 +119,13 @@ impl Config {
             .map_err(|_| "DS_COUNT n'est pas un entier".to_string())?;
         let mut sources = Vec::with_capacity(count);
         for idx in 0..count {
+            // L'identité logique par défaut est le nom de l'entrée ; le chart y met le
+            // `secretName` (ADR 0001), stable aux renames et aux rotations.
+            let logical_id_from = required(&format!("DS{idx}_NAME"))?;
             sources.push(DataSource {
-                name: required(&format!("DS{idx}_NAME"))?,
+                name: logical_id_from.clone(),
                 id: parse_id(idx)?,
+                logical_id: env_or(&format!("DS{idx}_LOGICAL_ID"), &logical_id_from),
                 engine: env_or(&format!("DS{idx}_ENGINE"), "postgres"),
                 dir: PathBuf::from(required(&format!("DS{idx}_DIR"))?),
                 keys: parse_map(&env_or(&format!("DS{idx}_KEYS"), "{}"), idx, "KEYS")?,
@@ -440,8 +444,53 @@ fn reconcile_one(
             )
             .into());
         }
-        let payload = json!({"name": source.name, "engine": source.engine, "details": want});
-        session.call("/api/database", "POST", Some(&payload))?;
+        // Découverte assistée : créer alors que des sources non marquées existent déjà est le
+        // symptôme exact d'une instance migrée qu'on n'a pas rattachée (l'incident de prod du
+        // 2026-11-05). On crée quand même — le comportement ne change pas — mais on liste les
+        // candidates avec l'id prêt à coller dans les values.
+        let unmarked: Vec<String> = databases
+            .iter()
+            .filter(|db| datasource::DataSource::marker_owner(db).is_none())
+            .filter(|db| {
+                !["is_sample", "is_audit", "is_attached_dwh"]
+                    .iter()
+                    .any(|flag| db.get(*flag) == Some(&Value::Bool(true)))
+            })
+            .take(5)
+            .map(|db| {
+                format!(
+                    "id {} '{}'",
+                    db.get("id").and_then(Value::as_i64).unwrap_or(0),
+                    db.get("name").and_then(Value::as_str).unwrap_or("?")
+                )
+            })
+            .collect();
+        if !unmarked.is_empty() {
+            log(&format!(
+                "[{}] création d'une nouvelle source alors que {} source(s) sans marqueur \
+                 existent — instance migrée ? à rattacher avec DS{idx}_ID : {}",
+                source.name,
+                unmarked.len(),
+                unmarked.join(", ")
+            ));
+        }
+        let payload = json!({"name": source.name, "engine": source.engine, "details": want,
+                             "description": source.merged_description(None)});
+        let created = session.call("/api/database", "POST", Some(&payload))?;
+        // v0.63 ignore la `description` du POST (absente du schéma de création, clés inconnues
+        // rejetées) : la poser par un PUT de suivi, sinon le marqueur n'existerait qu'au
+        // prochain passage avec dérive — c'est lui qui rend les migrations suivantes zéro-touch.
+        let wanted_description =
+            source.merged_description(created.get("description").and_then(Value::as_str));
+        if created.get("description").and_then(Value::as_str) != Some(wanted_description.as_str()) {
+            if let Some(created_id) = created.get("id").and_then(Value::as_i64) {
+                session.call(
+                    &format!("/api/database/{created_id}"),
+                    "PUT",
+                    Some(&json!({"description": wanted_description})),
+                )?;
+            }
+        }
         pushed.insert(idx, fingerprint);
         log(&format!("[{}] source créée (user {})", source.name, user));
         return Ok(());
@@ -466,6 +515,14 @@ fn reconcile_one(
     payload.insert("name".into(), Value::from(display_name.clone()));
     payload.insert("engine".into(), Value::from(source.engine.clone()));
     payload.insert("details".into(), Value::Object(want.clone()));
+    // La possession voyage avec la réécriture. Uniquement si l'API renvoie le champ : l'envoyer
+    // sur une version qui ne le renvoie pas effacerait le texte de l'utilisateur (ADR 0001).
+    if let Some(existing_description) = existing.get("description") {
+        payload.insert(
+            "description".into(),
+            Value::from(source.merged_description(existing_description.as_str())),
+        );
+    }
     for field in datasource::PRESERVED {
         if let Some(value) = existing.get(field) {
             payload.insert(field.into(), value.clone());
