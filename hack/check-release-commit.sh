@@ -16,7 +16,7 @@
 set -eu
 
 sha="${1:?usage: check-release-commit.sh <sha>}"
-repo="${GITHUB_REPOSITORY:-SocialGouv/metabase-datasource-sync}"
+repo="${GITHUB_REPOSITORY:-SocialGouv-OpenSource/metabase-datasource-sync}"
 required="${RELEASE_REQUIRED_CHECKS:-test acceptance-reelle image}"
 
 runs="$(gh api "repos/$repo/commits/$sha/check-runs?per_page=100" \
